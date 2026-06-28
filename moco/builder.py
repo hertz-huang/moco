@@ -118,7 +118,7 @@ class MoCo(nn.Module):
             im_q: a batch of query images
             im_k: a batch of key images
         Output:
-            logits, targets
+            logits, targets, pair_stats
         """
 
         # compute query features
@@ -154,10 +154,16 @@ class MoCo(nn.Module):
         # labels: positive key indicators
         labels = torch.zeros(logits.shape[0], dtype=torch.long).cuda()
 
+        # raw cosine similarities before temperature scaling
+        pair_stats = {
+            'pos_sim': l_pos,
+            'neg_sim': l_neg,
+        }
+
         # dequeue and enqueue
         self._dequeue_and_enqueue(k)
 
-        return logits, labels
+        return logits, labels, pair_stats
 
 
 # utils

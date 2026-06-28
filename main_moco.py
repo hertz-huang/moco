@@ -24,6 +24,7 @@ import torchvision.models as models
 
 import moco.loader
 import moco.builder
+import moco.transition
 
 model_names = sorted(name for name in models.__dict__
     if name.islower() and not name.startswith("__")
@@ -61,6 +62,8 @@ parser.add_argument('-p', '--print-freq', default=10, type=int,
                     metavar='N', help='print frequency (default: 10)')
 parser.add_argument('--resume', default='', type=str, metavar='PATH',
                     help='path to latest checkpoint (default: none)')
+parser.add_argument('--output-dir', default='.', type=str, metavar='DIR',
+                    help='directory for saving checkpoints (default: current directory)')
 parser.add_argument('--world-size', default=-1, type=int,
                     help='number of nodes for distributed training')
 parser.add_argument('--rank', default=-1, type=int,
@@ -96,6 +99,20 @@ parser.add_argument('--aug-plus', action='store_true',
                     help='use moco v2 data augmentation')
 parser.add_argument('--cos', action='store_true',
                     help='use cosine lr schedule')
+
+# options for transition-matrix corrected pair loss
+parser.add_argument('--tm-enable', action='store_true',
+                    help='use transition-matrix corrected pair BCE after warmup')
+parser.add_argument('--tm-warmup-epochs', default=10, type=int,
+                    help='epochs trained with standard MoCo before TM loss')
+parser.add_argument('--tm-sim-threshold', default=0.5, type=float,
+                    help='raw cosine similarity threshold for estimating Ts')
+parser.add_argument('--tm-ema', default=0.9, type=float,
+                    help='EMA momentum for epoch-level Ts estimates')
+parser.add_argument('--tm-lambda-neg', default=1.0, type=float,
+                    help='negative-pair loss weight in TM-BCE')
+parser.add_argument('--tm-pair-temperature', default=1.0, type=float,
+                    help='temperature for sigmoid pair probability in TM-BCE')
 
 
 def main():
@@ -191,6 +208,13 @@ def main_worker(gpu, ngpus_per_node, args):
 
     # define loss function (criterion) and optimizer
     criterion = nn.CrossEntropyLoss().cuda(args.gpu)
+    tm_estimator = None
+    if args.tm_enable:
+        tm_estimator = moco.transition.EpochTransitionEstimator(
+            threshold=args.tm_sim_threshold,
+            ema=args.tm_ema)
+        print("=> using epoch-level transition correction after {} warmup epochs"
+              .format(args.tm_warmup_epochs))
 
     optimizer = torch.optim.SGD(model.parameters(), args.lr,
                                 momentum=args.momentum,
@@ -209,6 +233,8 @@ def main_worker(gpu, ngpus_per_node, args):
             args.start_epoch = checkpoint['epoch']
             model.load_state_dict(checkpoint['state_dict'])
             optimizer.load_state_dict(checkpoint['optimizer'])
+            if tm_estimator is not None and checkpoint.get('tm_state') is not None:
+                tm_estimator.load_state_dict(checkpoint['tm_state'])
             print("=> loaded checkpoint '{}' (epoch {})"
                   .format(args.resume, checkpoint['epoch']))
         else:
@@ -263,27 +289,50 @@ def main_worker(gpu, ngpus_per_node, args):
         adjust_learning_rate(optimizer, epoch, args)
 
         # train for one epoch
-        train(train_loader, model, criterion, optimizer, epoch, args)
+        train(train_loader, model, criterion, optimizer, epoch, args, tm_estimator)
+
+        tm_state = None
+        if tm_estimator is not None:
+            tm_stats = tm_estimator.finalize_epoch()
+            tm_state = tm_estimator.state_dict()
+            print("Epoch: [{}] estimated Ts alpha {:.4f} beta {:.4f} "
+                  "epoch_alpha {:.4f} epoch_beta {:.4f} "
+                  "mean_pos {:.4f} mean_neg {:.4f}"
+                  .format(epoch, tm_stats['alpha'], tm_stats['beta'],
+                          tm_stats['epoch_alpha'], tm_stats['epoch_beta'],
+                          tm_stats['mean_pos_sim'], tm_stats['mean_neg_sim']))
 
         if not args.multiprocessing_distributed or (args.multiprocessing_distributed
                 and args.rank % ngpus_per_node == 0):
-            save_checkpoint({
+            os.makedirs(args.output_dir, exist_ok=True)
+            checkpoint_state = {
                 'epoch': epoch + 1,
                 'arch': args.arch,
                 'state_dict': model.state_dict(),
                 'optimizer' : optimizer.state_dict(),
-            }, is_best=False, filename='checkpoint_{:04d}.pth.tar'.format(epoch))
+            }
+            if tm_state is not None:
+                checkpoint_state['tm_state'] = tm_state
+            save_checkpoint(checkpoint_state, is_best=False,
+                            filename=os.path.join(
+                                args.output_dir,
+                                'checkpoint_{:04d}.pth.tar'.format(epoch)))
 
 
-def train(train_loader, model, criterion, optimizer, epoch, args):
+def train(train_loader, model, criterion, optimizer, epoch, args, tm_estimator=None):
     batch_time = AverageMeter('Time', ':6.3f')
     data_time = AverageMeter('Data', ':6.3f')
     losses = AverageMeter('Loss', ':.4e')
     top1 = AverageMeter('Acc@1', ':6.2f')
     top5 = AverageMeter('Acc@5', ':6.2f')
+    pos_sim_meter = AverageMeter('PosSim', ':.3f')
+    neg_sim_meter = AverageMeter('NegSim', ':.3f')
+    alpha_meter = AverageMeter('Alpha', ':.3f')
+    beta_meter = AverageMeter('Beta', ':.3f')
     progress = ProgressMeter(
         len(train_loader),
-        [batch_time, data_time, losses, top1, top5],
+        [batch_time, data_time, losses, top1, top5,
+         pos_sim_meter, neg_sim_meter, alpha_meter, beta_meter],
         prefix="Epoch: [{}]".format(epoch))
 
     # switch to train mode
@@ -299,8 +348,26 @@ def train(train_loader, model, criterion, optimizer, epoch, args):
             images[1] = images[1].cuda(args.gpu, non_blocking=True)
 
         # compute output
-        output, target = model(im_q=images[0], im_k=images[1])
-        loss = criterion(output, target)
+        output, target, pair_stats = model(im_q=images[0], im_k=images[1])
+        if tm_estimator is not None:
+            tm_estimator.update_batch_stats(
+                pair_stats['pos_sim'], pair_stats['neg_sim'])
+
+        use_tm_loss = (
+            tm_estimator is not None and
+            epoch >= args.tm_warmup_epochs and
+            tm_estimator.has_transition()
+        )
+        if use_tm_loss:
+            transition_matrix = tm_estimator.matrix(device=output.device)
+            loss = moco.transition.transition_corrected_pair_bce_loss(
+                pair_stats['pos_sim'],
+                pair_stats['neg_sim'],
+                transition_matrix,
+                lambda_neg=args.tm_lambda_neg,
+                pair_temperature=args.tm_pair_temperature)
+        else:
+            loss = criterion(output, target)
 
         # acc1/acc5 are (K+1)-way contrast classifier accuracy
         # measure accuracy and record loss
@@ -308,6 +375,11 @@ def train(train_loader, model, criterion, optimizer, epoch, args):
         losses.update(loss.item(), images[0].size(0))
         top1.update(acc1[0], images[0].size(0))
         top5.update(acc5[0], images[0].size(0))
+        pos_sim_meter.update(pair_stats['pos_sim'].mean().item(), images[0].size(0))
+        neg_sim_meter.update(pair_stats['neg_sim'].mean().item(), images[0].size(0))
+        if tm_estimator is not None and tm_estimator.has_transition():
+            alpha_meter.update(tm_estimator.alpha, images[0].size(0))
+            beta_meter.update(tm_estimator.beta, images[0].size(0))
 
         # compute gradient and do SGD step
         optimizer.zero_grad()
