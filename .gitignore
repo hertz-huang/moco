@@ -1,0 +1,15 @@
+.venv/
+.runtime/
+data/
+runs/
+logs/
+__pycache__/
+*.pyc
+*.log
+*.out
+*.pth
+*.pth.tar
+*.pt
+*.zip
+*.tar.gz
+.env

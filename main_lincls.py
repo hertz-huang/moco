@@ -28,6 +28,11 @@ model_names = sorted(name for name in models.__dict__
 parser = argparse.ArgumentParser(description='PyTorch ImageNet Training')
 parser.add_argument('data', metavar='DIR',
                     help='path to dataset')
+parser.add_argument('--image-size', default=224, type=int, help='transform output image size')
+parser.add_argument('--norm-mean', default=[0.485, 0.456, 0.406], nargs=3, type=float, help='RGB normalization mean')
+parser.add_argument('--norm-std', default=[0.229, 0.224, 0.225], nargs=3, type=float, help='RGB normalization standard deviation')
+parser.add_argument('--stem', default='cifar', choices=['cifar', 'standard'], help='ResNet input stem; cifar uses 3x3 stride 1 without maxpool')
+parser.add_argument('--val-resize-size', default=256, type=int, help='validation resize before center crop')
 parser.add_argument('-a', '--arch', metavar='ARCH', default='resnet50',
                     choices=model_names,
                     help='model architecture: ' +
@@ -57,6 +62,8 @@ parser.add_argument('-p', '--print-freq', default=10, type=int,
                     metavar='N', help='print frequency (default: 10)')
 parser.add_argument('--resume', default='', type=str, metavar='PATH',
                     help='path to latest checkpoint (default: none)')
+parser.add_argument('--output-dir', default='runs/checkpoints/linear_eval', type=str,
+                    metavar='DIR', help='directory for saving linear evaluation checkpoints')
 parser.add_argument('-e', '--evaluate', dest='evaluate', action='store_true',
                     help='evaluate model on validation set')
 parser.add_argument('--world-size', default=-1, type=int,
@@ -80,11 +87,18 @@ parser.add_argument('--multiprocessing-distributed', action='store_true',
 parser.add_argument('--pretrained', default='', type=str,
                     help='path to moco pretrained checkpoint')
 
+parser.add_argument('--num-classes', default=100, type=int,
+                    help='number of classes for linear evaluation')
+
 best_acc1 = 0
 
 
 def main():
     args = parser.parse_args()
+    if args.val_resize_size < args.image_size:
+        parser.error("val-resize-size must be at least image-size")
+    if args.image_size <= 0 or any(std <= 0 for std in args.norm_std):
+        parser.error("image-size and normalization standard deviations must be positive")
 
     if args.seed is not None:
         random.seed(args.seed)
@@ -119,6 +133,16 @@ def main():
 
 
 def main_worker(gpu, ngpus_per_node, args):
+
+    if args.seed is not None:
+        import numpy as np
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        torch.cuda.manual_seed_all(args.seed)
+        cudnn.deterministic = True
+        cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True)
     global best_acc1
     args.gpu = gpu
 
@@ -142,7 +166,12 @@ def main_worker(gpu, ngpus_per_node, args):
                                 world_size=args.world_size, rank=args.rank)
     # create model
     print("=> creating model '{}'".format(args.arch))
-    model = models.__dict__[args.arch]()
+    model = models.__dict__[args.arch](num_classes=args.num_classes)
+
+    if args.stem == 'cifar':
+        model.conv1 = nn.Conv2d(3, model.conv1.out_channels,
+                               kernel_size=3, stride=1, padding=1, bias=False)
+        model.maxpool = nn.Identity()
 
     # freeze all layers but the last fc
     for name, param in model.named_parameters():
@@ -237,18 +266,17 @@ def main_worker(gpu, ngpus_per_node, args):
         else:
             print("=> no checkpoint found at '{}'".format(args.resume))
 
-    cudnn.benchmark = True
+    cudnn.benchmark = args.seed is None
 
     # Data loading code
     traindir = os.path.join(args.data, 'train')
     valdir = os.path.join(args.data, 'val')
-    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                                     std=[0.229, 0.224, 0.225])
+    normalize = transforms.Normalize(mean=args.norm_mean, std=args.norm_std)
 
     train_dataset = datasets.ImageFolder(
         traindir,
         transforms.Compose([
-            transforms.RandomResizedCrop(224),
+            transforms.RandomResizedCrop(args.image_size),
             transforms.RandomHorizontalFlip(),
             transforms.ToTensor(),
             normalize,
@@ -265,8 +293,8 @@ def main_worker(gpu, ngpus_per_node, args):
 
     val_loader = torch.utils.data.DataLoader(
         datasets.ImageFolder(valdir, transforms.Compose([
-            transforms.Resize(256),
-            transforms.CenterCrop(224),
+            transforms.Resize(args.val_resize_size),
+            transforms.CenterCrop(args.image_size),
             transforms.ToTensor(),
             normalize,
         ])),
@@ -294,13 +322,14 @@ def main_worker(gpu, ngpus_per_node, args):
 
         if not args.multiprocessing_distributed or (args.multiprocessing_distributed
                 and args.rank % ngpus_per_node == 0):
+            os.makedirs(args.output_dir, exist_ok=True)
             save_checkpoint({
                 'epoch': epoch + 1,
                 'arch': args.arch,
                 'state_dict': model.state_dict(),
                 'best_acc1': best_acc1,
                 'optimizer' : optimizer.state_dict(),
-            }, is_best)
+            }, is_best, filename=os.path.join(args.output_dir, 'checkpoint.pth.tar'))
             if epoch == args.start_epoch:
                 sanity_check(model.state_dict(), args.pretrained)
 
@@ -404,7 +433,7 @@ def validate(val_loader, model, criterion, args):
 def save_checkpoint(state, is_best, filename='checkpoint.pth.tar'):
     torch.save(state, filename)
     if is_best:
-        shutil.copyfile(filename, 'model_best.pth.tar')
+        shutil.copyfile(filename, os.path.join(os.path.dirname(filename), 'model_best.pth.tar'))
 
 
 def sanity_check(state_dict, pretrained_weights):
@@ -493,7 +522,7 @@ def accuracy(output, target, topk=(1,)):
 
         res = []
         for k in topk:
-            correct_k = correct[:k].view(-1).float().sum(0, keepdim=True)
+            correct_k = correct[:k].reshape(-1).float().sum(0, keepdim=True)
             res.append(correct_k.mul_(100.0 / batch_size))
         return res
 

@@ -10,6 +10,7 @@ import time
 import warnings
 
 import torch
+import json
 import torch.nn as nn
 import torch.nn.parallel
 import torch.backends.cudnn as cudnn
@@ -33,6 +34,10 @@ model_names = sorted(name for name in models.__dict__
 parser = argparse.ArgumentParser(description='PyTorch ImageNet Training')
 parser.add_argument('data', metavar='DIR',
                     help='path to dataset')
+parser.add_argument('--image-size', default=32, type=int, help='transform output image size')
+parser.add_argument('--norm-mean', default=[0.4914, 0.4822, 0.4465], nargs=3, type=float, help='RGB normalization mean')
+parser.add_argument('--norm-std', default=[0.2023, 0.1994, 0.201], nargs=3, type=float, help='RGB normalization standard deviation')
+parser.add_argument('--stem', default='cifar', choices=['cifar', 'standard'], help='ResNet input stem; cifar uses 3x3 stride 1 without maxpool')
 parser.add_argument('-a', '--arch', metavar='ARCH', default='resnet50',
                     choices=model_names,
                     help='model architecture: ' +
@@ -62,8 +67,8 @@ parser.add_argument('-p', '--print-freq', default=10, type=int,
                     metavar='N', help='print frequency (default: 10)')
 parser.add_argument('--resume', default='', type=str, metavar='PATH',
                     help='path to latest checkpoint (default: none)')
-parser.add_argument('--output-dir', default='.', type=str, metavar='DIR',
-                    help='directory for saving checkpoints (default: current directory)')
+parser.add_argument('--output-dir', default='runs/checkpoints/pretrain', type=str, metavar='DIR',
+                    help='directory for saving checkpoints (default: runs/checkpoints/pretrain)')
 parser.add_argument('--world-size', default=-1, type=int,
                     help='number of nodes for distributed training')
 parser.add_argument('--rank', default=-1, type=int,
@@ -97,6 +102,10 @@ parser.add_argument('--mlp', action='store_true',
                     help='use mlp head')
 parser.add_argument('--aug-plus', action='store_true',
                     help='use moco v2 data augmentation')
+parser.add_argument('--augmentation', default='legacy',
+                    choices=('legacy', 'weak', 'rsa-strong'),
+                    help='legacy follows --aug-plus; weak selects current weak aug; '
+                         'rsa-strong selects RSA aggressive two-view augmentation')
 parser.add_argument('--cos', action='store_true',
                     help='use cosine lr schedule')
 
@@ -114,9 +123,28 @@ parser.add_argument('--tm-lambda-neg', default=1.0, type=float,
 parser.add_argument('--tm-pair-temperature', default=1.0, type=float,
                     help='temperature for sigmoid pair probability in TM-BCE')
 
+parser.add_argument('--tm-identity', action='store_true',
+                    help='use identity transition matrix for BCE no-correction ablation')
+parser.add_argument('--tm-infonce', action='store_true',
+                    help='use transition-reweighted InfoNCE instead of TM-BCE after warmup')
+parser.add_argument('--tm-fixed-alpha', default=None, type=float,
+                    help='fixed positive-to-negative flip probability; requires --tm-fixed-beta')
+parser.add_argument('--tm-fixed-beta', default=None, type=float,
+                    help='fixed negative-to-positive flip probability; requires --tm-fixed-alpha')
+
 
 def main():
     args = parser.parse_args()
+    if args.image_size <= 0 or any(std <= 0 for std in args.norm_std):
+        parser.error("image-size and normalization standard deviations must be positive")
+    fixed_rates = (args.tm_fixed_alpha, args.tm_fixed_beta)
+    if any(rate is not None for rate in fixed_rates):
+        if any(rate is None for rate in fixed_rates):
+            parser.error('--tm-fixed-alpha and --tm-fixed-beta must be supplied together')
+        if not all(0.0 <= rate <= 1.0 for rate in fixed_rates):
+            parser.error('fixed transition probabilities must lie in [0, 1]')
+        if not args.tm_enable or args.tm_identity:
+            parser.error('fixed probabilities require --tm-enable and cannot use --tm-identity')
 
     if args.seed is not None:
         random.seed(args.seed)
@@ -151,6 +179,16 @@ def main():
 
 
 def main_worker(gpu, ngpus_per_node, args):
+
+    if args.seed is not None:
+        import numpy as np
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        torch.cuda.manual_seed_all(args.seed)
+        cudnn.deterministic = True
+        cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True)
     args.gpu = gpu
 
     # suppress printing if not master
@@ -175,7 +213,8 @@ def main_worker(gpu, ngpus_per_node, args):
     print("=> creating model '{}'".format(args.arch))
     model = moco.builder.MoCo(
         models.__dict__[args.arch],
-        args.moco_dim, args.moco_k, args.moco_m, args.moco_t, args.mlp)
+        args.moco_dim, args.moco_k, args.moco_m, args.moco_t, args.mlp,
+        stem=args.stem)
     print(model)
 
     if args.distributed:
@@ -209,12 +248,23 @@ def main_worker(gpu, ngpus_per_node, args):
     # define loss function (criterion) and optimizer
     criterion = nn.CrossEntropyLoss().cuda(args.gpu)
     tm_estimator = None
+    fixed_transition = None
     if args.tm_enable:
-        tm_estimator = moco.transition.EpochTransitionEstimator(
-            threshold=args.tm_sim_threshold,
-            ema=args.tm_ema)
-        print("=> using epoch-level transition correction after {} warmup epochs"
-              .format(args.tm_warmup_epochs))
+        device = next(model.parameters()).device
+        if args.tm_fixed_alpha is not None:
+            fixed_transition = moco.transition.build_transition_matrix(
+                args.tm_fixed_alpha, args.tm_fixed_beta, device=device)
+        elif args.tm_identity:
+            fixed_transition = moco.transition.build_transition_matrix(
+                0.12, 0.02, device=device)
+        else:
+            tm_estimator = moco.transition.EpochTransitionEstimator(
+                threshold=args.tm_sim_threshold, ema=args.tm_ema)
+        print("=> using {} transition correction after {} warmup epochs".format(
+            'fixed' if fixed_transition is not None else 'epoch-level',
+            args.tm_warmup_epochs))
+        if fixed_transition is not None:
+            print('=> fixed transition matrix:', fixed_transition)
 
     optimizer = torch.optim.SGD(model.parameters(), args.lr,
                                 momentum=args.momentum,
@@ -240,36 +290,70 @@ def main_worker(gpu, ngpus_per_node, args):
         else:
             print("=> no checkpoint found at '{}'".format(args.resume))
 
-    cudnn.benchmark = True
+    cudnn.benchmark = args.seed is None
 
     # Data loading code
     traindir = os.path.join(args.data, 'train')
-    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                                     std=[0.229, 0.224, 0.225])
-    if args.aug_plus:
-        # MoCo v2's aug: similar to SimCLR https://arxiv.org/abs/2002.05709
+    #normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
+    #                                 std=[0.229, 0.224, 0.225])
+    normalize = transforms.Normalize(mean=args.norm_mean, std=args.norm_std)
+
+    if args.augmentation == 'rsa-strong':
+        augmentation = moco.loader.rsa_strong_augmentation(args.image_size, normalize)
+    elif args.augmentation == 'weak' or args.aug_plus:
         augmentation = [
-            transforms.RandomResizedCrop(224, scale=(0.2, 1.)),
+            transforms.RandomResizedCrop(
+                size=args.image_size,
+                scale=(0.6, 1.0),
+                ratio=(3/4, 4/3),
+                interpolation=transforms.InterpolationMode.BILINEAR,
+                antialias=True,
+            ),
+            transforms.RandomHorizontalFlip(p=0.5),
             transforms.RandomApply([
-                transforms.ColorJitter(0.4, 0.4, 0.4, 0.1)  # not strengthened
-            ], p=0.8),
-            transforms.RandomGrayscale(p=0.2),
-            transforms.RandomApply([moco.loader.GaussianBlur([.1, 2.])], p=0.5),
-            transforms.RandomHorizontalFlip(),
+            transforms.ColorJitter(0.1, 0.1, 0.1, 0.02)
+            ], p=0.5),
+
+            # A档不加灰度，不加模糊
             transforms.ToTensor(),
-            normalize
+            normalize,
         ]
     else:
-        # MoCo v1's aug: the same as InstDisc https://arxiv.org/abs/1805.01978
         augmentation = [
-            transforms.RandomResizedCrop(224, scale=(0.2, 1.)),
-            transforms.RandomGrayscale(p=0.2),
-            transforms.ColorJitter(0.4, 0.4, 0.4, 0.4),
+            transforms.RandomResizedCrop(args.image_size, scale=(0.2, 1.0)),
             transforms.RandomHorizontalFlip(),
             transforms.ToTensor(),
             normalize
         ]
 
+
+    
+    # if args.aug_plus:
+    #     # MoCo v2's aug: similar to SimCLR https://arxiv.org/abs/2002.05709
+    #     augmentation = [
+    #         transforms.RandomResizedCrop(32, scale=(0.08, 1.)),
+    #         transforms.RandomApply([
+    #             transforms.ColorJitter(0.4, 0.4, 0.4, 0.1)  # not strengthened
+    #         ], p=0.8),
+    #         transforms.RandomGrayscale(p=0.2),
+    #         transforms.RandomApply([moco.loader.GaussianBlur([.1, 2.])], p=0.5),
+    #         transforms.RandomHorizontalFlip(),
+    #         transforms.ToTensor(),
+    #         normalize
+    #     ]
+    # else:
+    #     [
+    #     # MoCo v1's aug: the same as InstDisc https://arxiv.org/abs/1805.01978
+
+    #         transforms.RandomResizedCrop(32, scale=(0.2, 1.)),
+    #         transforms.RandomGrayscale(p=0.2),
+    #         transforms.ColorJitter(0.4, 0.4, 0.4, 0.4),
+    #         transforms.RandomHorizontalFlip(),
+    #         transforms.ToTensor(),
+    #         normalize
+    #     ]
+
+    print('=> pretraining augmentation: {} {}'.format(args.augmentation, augmentation))
     train_dataset = datasets.ImageFolder(
         traindir,
         moco.loader.TwoCropsTransform(transforms.Compose(augmentation)))
@@ -289,12 +373,17 @@ def main_worker(gpu, ngpus_per_node, args):
         adjust_learning_rate(optimizer, epoch, args)
 
         # train for one epoch
-        train(train_loader, model, criterion, optimizer, epoch, args, tm_estimator)
+        epoch_started = time.time()
+        metrics = train(train_loader, model, criterion, optimizer, epoch, args,
+                        tm_estimator, fixed_transition)
+        metrics.update(epoch=epoch, seconds=time.time() - epoch_started)
 
         tm_state = None
         if tm_estimator is not None:
             tm_stats = tm_estimator.finalize_epoch()
             tm_state = tm_estimator.state_dict()
+            metrics['estimated_alpha'] = tm_estimator.alpha
+            metrics['estimated_beta'] = tm_estimator.beta
             print("Epoch: [{}] estimated Ts alpha {:.4f} beta {:.4f} "
                   "epoch_alpha {:.4f} epoch_beta {:.4f} "
                   "mean_pos {:.4f} mean_neg {:.4f}"
@@ -305,6 +394,9 @@ def main_worker(gpu, ngpus_per_node, args):
         if not args.multiprocessing_distributed or (args.multiprocessing_distributed
                 and args.rank % ngpus_per_node == 0):
             os.makedirs(args.output_dir, exist_ok=True)
+            metrics_path = os.path.join(args.output_dir, 'epoch_metrics.jsonl')
+            with open(metrics_path, 'w' if epoch == 0 else 'a') as metrics_file:
+                metrics_file.write(json.dumps(metrics) + '\n')
             checkpoint_state = {
                 'epoch': epoch + 1,
                 'arch': args.arch,
@@ -318,8 +410,47 @@ def main_worker(gpu, ngpus_per_node, args):
                                 args.output_dir,
                                 'checkpoint_{:04d}.pth.tar'.format(epoch)))
 
+def transition_reweighted_infonce_loss(output, target, transition_matrix):
+    """
+    output: [B, 1 + K], already divided by moco_t
+    target: [B], all zeros
 
-def train(train_loader, model, criterion, optimizer, epoch, args, tm_estimator=None):
+    transition_matrix order assumed [negative, positive]:
+        T = [[p_nn, p_np],
+             [p_pn, p_pp]]
+
+    loss:
+        -log p_pp exp(s_pos) /
+             [p_pp exp(s_pos) + p_nn sum_j exp(s_neg_j)]
+    """
+    eps = 1e-12
+
+    # 1. K+1-way InfoNCE logits -> probabilities
+    probs = torch.softmax(output, dim=1)
+
+    # 2. probability assigned to designated positive
+    p_pos = probs.gather(1, target.unsqueeze(1)).squeeze(1)
+
+    # 3. aggregate probability mass of all negatives
+    p_neg = 1.0 - p_pos
+
+    # 4. transition rates
+    alpha = transition_matrix[1, 0].detach()
+    beta = transition_matrix[0, 1].detach()
+
+    # 5. forward correction
+    # P(observed positive)
+    observed_pos_prob = (
+        (1.0 - alpha) * p_pos
+        + beta * p_neg
+    )
+
+    loss = -torch.log(observed_pos_prob.clamp(min=eps))
+    return loss.mean()
+
+def train(train_loader, model, criterion, optimizer, epoch, args,
+          tm_estimator=None, fixed_transition=None):
+
     batch_time = AverageMeter('Time', ':6.3f')
     data_time = AverageMeter('Data', ':6.3f')
     losses = AverageMeter('Loss', ':.4e')
@@ -353,19 +484,20 @@ def train(train_loader, model, criterion, optimizer, epoch, args, tm_estimator=N
             tm_estimator.update_batch_stats(
                 pair_stats['pos_sim'], pair_stats['neg_sim'])
 
-        use_tm_loss = (
-            tm_estimator is not None and
-            epoch >= args.tm_warmup_epochs and
-            tm_estimator.has_transition()
-        )
-        if use_tm_loss:
+        transition_matrix = fixed_transition
+        if tm_estimator is not None and tm_estimator.has_transition():
             transition_matrix = tm_estimator.matrix(device=output.device)
-            loss = moco.transition.transition_corrected_pair_bce_loss(
-                pair_stats['pos_sim'],
-                pair_stats['neg_sim'],
-                transition_matrix,
-                lambda_neg=args.tm_lambda_neg,
-                pair_temperature=args.tm_pair_temperature)
+        if epoch >= args.tm_warmup_epochs and transition_matrix is not None:
+            if args.tm_infonce:
+                loss = transition_reweighted_infonce_loss(
+                    output, target, transition_matrix)
+            else:
+                loss = moco.transition.transition_corrected_pair_bce_loss(
+                    pair_stats['pos_sim'],
+                    pair_stats['neg_sim'],
+                    transition_matrix,
+                    lambda_neg=args.tm_lambda_neg,
+                    pair_temperature=args.tm_pair_temperature)
         else:
             loss = criterion(output, target)
 
@@ -377,9 +509,9 @@ def train(train_loader, model, criterion, optimizer, epoch, args, tm_estimator=N
         top5.update(acc5[0], images[0].size(0))
         pos_sim_meter.update(pair_stats['pos_sim'].mean().item(), images[0].size(0))
         neg_sim_meter.update(pair_stats['neg_sim'].mean().item(), images[0].size(0))
-        if tm_estimator is not None and tm_estimator.has_transition():
-            alpha_meter.update(tm_estimator.alpha, images[0].size(0))
-            beta_meter.update(tm_estimator.beta, images[0].size(0))
+        if transition_matrix is not None:
+            alpha_meter.update(transition_matrix[1, 0].item(), images[0].size(0))
+            beta_meter.update(transition_matrix[0, 1].item(), images[0].size(0))
 
         # compute gradient and do SGD step
         optimizer.zero_grad()
@@ -392,6 +524,14 @@ def train(train_loader, model, criterion, optimizer, epoch, args, tm_estimator=N
 
         if i % args.print_freq == 0:
             progress.display(i)
+
+    corrected = epoch >= args.tm_warmup_epochs and transition_matrix is not None
+    return dict(matrix_alpha=transition_matrix[1, 0].item() if transition_matrix is not None else None,
+                matrix_beta=transition_matrix[0, 1].item() if transition_matrix is not None else None,
+                loss=losses.avg, contrast_acc1=float(top1.avg),
+                contrast_acc5=float(top5.avg), corrected=corrected,
+                used_alpha=transition_matrix[1, 0].item() if corrected else None,
+                used_beta=transition_matrix[0, 1].item() if corrected else None)
 
 
 def save_checkpoint(state, is_best, filename='checkpoint.pth.tar'):
@@ -465,7 +605,7 @@ def accuracy(output, target, topk=(1,)):
 
         res = []
         for k in topk:
-            correct_k = correct[:k].view(-1).float().sum(0, keepdim=True)
+            correct_k = correct[:k].reshape(-1).float().sum(0, keepdim=True)
             res.append(correct_k.mul_(100.0 / batch_size))
         return res
 

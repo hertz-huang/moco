@@ -2,6 +2,14 @@
 import torch
 
 
+def build_transition_matrix(alpha, beta, device=None):
+    """Rows: clean negative/positive; columns: observed negative/positive."""
+    if not (0.0 <= alpha <= 1.0 and 0.0 <= beta <= 1.0):
+        raise ValueError('transition probabilities must lie in [0, 1]')
+    return torch.tensor([[1. - beta, beta], [alpha, 1. - alpha]],
+                        dtype=torch.float32, device=device)
+
+
 class EpochTransitionEstimator(object):
     """
     Estimate a pair-level similarity transition matrix from epoch statistics.
@@ -81,13 +89,7 @@ class EpochTransitionEstimator(object):
     def matrix(self, device=None):
         if not self.has_transition():
             raise RuntimeError('transition matrix is not initialized')
-        matrix = torch.tensor([
-            [1. - self.beta, self.beta],
-            [self.alpha, 1. - self.alpha],
-        ], dtype=torch.float32)
-        if device is not None:
-            matrix = matrix.to(device)
-        return matrix
+        return build_transition_matrix(self.alpha, self.beta, device=device)
 
     def state_dict(self):
         return {

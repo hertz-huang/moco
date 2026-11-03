@@ -1,0 +1,12 @@
+{
+  "origin": "323 rsa_strong_beta0_v1/prepared_source",
+  "python_files_sha256": {
+    "main_moco.py": "7aae4d6b403168d699472d9a9c54d86ccf1c8cedb1466fab31ed1a103302eac5",
+    "main_lincls.py": "ff5a2f17e916a40bda4ad116ca475209d6e72eb6e167c012fc97a6b59070a75b",
+    "scripts/write_experiment_readme.py": "d77254d47b3ec5c8690d5b687e70f80b898280a82cffdd8fb2d01bb4d923d850",
+    "moco/transition.py": "10727fe026fa3328512714216c9d1479fc88f35649e108d41397402f5b501317",
+    "moco/__init__.py": "9e535c45af09ac24ef8d5631a151f77febafe72a92ad6bfeb2d941f0c4a54e35",
+    "moco/builder.py": "f2da4801d3a9bc81c857bb0f6c3810dcf33f2850f610a6bdec561271b4d20816",
+    "moco/loader.py": "8ec91dd9181a27fab413a50d0028334326e75475349848a068c0e51d2616ef2a"
+  }
+}
