@@ -8,6 +8,7 @@
 
 import argparse
 import builtins
+import json
 import math
 import os
 import random
@@ -30,6 +31,9 @@ import torchvision.datasets as datasets
 import torchvision.models as models
 import torchvision.transforms as transforms
 
+from moco import cifar
+from moco.cosine_infonce import active_mode, cosine_infonce_loss
+
 
 model_names = sorted(
     name
@@ -38,6 +42,9 @@ model_names = sorted(
 )
 
 parser = argparse.ArgumentParser(description="PyTorch ImageNet Training")
+parser.add_argument(
+    "--cifar", type=int, choices=(10, 100), help="use the 32px CIFAR ResNet protocol"
+)
 parser.add_argument("data", metavar="DIR", help="path to dataset")
 parser.add_argument(
     "-a",
@@ -170,15 +177,27 @@ parser.add_argument(
 )
 
 # options for moco v2
-parser.add_argument("--mlp", action="store_true", help="use mlp head")
+parser.add_argument("--mlp", action="store_true", help="use a two-layer MoCo v2 projection")
+parser.add_argument(
+    "--symmetric", action="store_true", help="contrast A->B and B->A in one forward pass"
+)
 parser.add_argument(
     "--aug-plus", action="store_true", help="use moco v2 data augmentation"
 )
 parser.add_argument("--cos", action="store_true", help="use cosine lr schedule")
+parser.add_argument(
+    "--cosine-infonce", choices=("off", "inside"), default="off",
+    help="after 30 epochs, apply cosine weights to positive and negative logits inside softmax",
+)
+parser.add_argument(
+    "--save-epochs", type=int, nargs="+", help="completed epochs to save (default all)"
+)
 
 
 def main():
     args = parser.parse_args()
+    if args.save_epochs and not all(1 <= n <= args.epochs for n in args.save_epochs):
+        parser.error("--save-epochs must be between 1 and --epochs")
 
     if args.seed is not None:
         random.seed(args.seed)
@@ -218,6 +237,9 @@ def main():
 
 def main_worker(gpu, ngpus_per_node, args):
     args.gpu = gpu
+    seeded_cifar = args.cifar is not None and args.seed is not None
+    if seeded_cifar:
+        cifar.seed_worker(args.seed)
 
     # suppress printing if not master
     if args.multiprocessing_distributed and args.gpu != 0:
@@ -252,6 +274,8 @@ def main_worker(gpu, ngpus_per_node, args):
         args.moco_m,
         args.moco_t,
         args.mlp,
+        cifar=bool(args.cifar),
+        symmetric=args.symmetric,
     )
     print(model)
 
@@ -305,6 +329,9 @@ def main_worker(gpu, ngpus_per_node, args):
                 # Map model to be loaded to specified single gpu.
                 loc = "cuda:{}".format(args.gpu)
                 checkpoint = torch.load(args.resume, map_location=loc)
+            for name in ("mlp", "symmetric"):
+                if name in checkpoint and checkpoint[name] != getattr(args, name):
+                    raise ValueError(f"resume requires {name}={checkpoint[name]}")
             args.start_epoch = checkpoint["epoch"]
             model.load_state_dict(checkpoint["state_dict"])
             optimizer.load_state_dict(checkpoint["optimizer"])
@@ -316,17 +343,18 @@ def main_worker(gpu, ngpus_per_node, args):
         else:
             print("=> no checkpoint found at '{}'".format(args.resume))
 
-    cudnn.benchmark = True
+    cudnn.benchmark = not seeded_cifar
 
     # Data loading code
     traindir = os.path.join(args.data, "train")
-    normalize = transforms.Normalize(
+    crop_size = 32 if args.cifar else 224
+    normalize = cifar.normalize() if args.cifar else transforms.Normalize(
         mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
     )
     if args.aug_plus:
         # MoCo v2's aug: similar to SimCLR https://arxiv.org/abs/2002.05709
         augmentation = [
-            transforms.RandomResizedCrop(224, scale=(0.2, 1.0)),
+            transforms.RandomResizedCrop(crop_size, scale=(0.2, 1.0)),
             transforms.RandomApply(
                 [transforms.ColorJitter(0.4, 0.4, 0.4, 0.1)],
                 p=0.8,  # not strengthened
@@ -340,7 +368,7 @@ def main_worker(gpu, ngpus_per_node, args):
     else:
         # MoCo v1's aug: the same as InstDisc https://arxiv.org/abs/1805.01978
         augmentation = [
-            transforms.RandomResizedCrop(224, scale=(0.2, 1.0)),
+            transforms.RandomResizedCrop(crop_size, scale=(0.2, 1.0)),
             transforms.RandomGrayscale(p=0.2),
             transforms.ColorJitter(0.4, 0.4, 0.4, 0.4),
             transforms.RandomHorizontalFlip(),
@@ -353,7 +381,9 @@ def main_worker(gpu, ngpus_per_node, args):
     )
 
     if args.distributed:
-        train_sampler = torch.utils.data.distributed.DistributedSampler(train_dataset)
+        train_sampler = torch.utils.data.distributed.DistributedSampler(
+            train_dataset, seed=args.seed if seeded_cifar else 0
+        )
     else:
         train_sampler = None
 
@@ -373,15 +403,29 @@ def main_worker(gpu, ngpus_per_node, args):
         adjust_learning_rate(optimizer, epoch, args)
 
         # train for one epoch
-        train(train_loader, model, criterion, optimizer, epoch, args)
+        started = time.perf_counter()
+        loss = train(train_loader, model, criterion, optimizer, epoch, args)
+        seconds = time.perf_counter() - started
 
         if not args.multiprocessing_distributed or (
             args.multiprocessing_distributed and args.rank % ngpus_per_node == 0
         ):
+            if args.save_epochs:
+                metrics = dict(
+                    epoch=epoch, seconds=seconds, loss=loss,
+                    mode=active_mode(args.cosine_infonce, epoch),
+                    mlp=args.mlp, symmetric=args.symmetric,
+                )
+                with open("epoch_metrics.jsonl", "w" if epoch == 0 else "a") as f:
+                    f.write(json.dumps(metrics) + "\n")
+                if epoch + 1 not in args.save_epochs:
+                    continue
             save_checkpoint(
                 {
                     "epoch": epoch + 1,
                     "arch": args.arch,
+                    "mlp": args.mlp,
+                    "symmetric": args.symmetric,
                     "state_dict": model.state_dict(),
                     "optimizer": optimizer.state_dict(),
                 },
@@ -404,6 +448,9 @@ def train(train_loader, model, criterion, optimizer, epoch, args):
 
     # switch to train mode
     model.train()
+    mode = active_mode(args.cosine_infonce, epoch)
+    if args.cosine_infonce != "off":
+        print(f"Epoch {epoch + 1}: InfoNCE {mode}")
 
     end = time.time()
     for i, (images, _) in enumerate(train_loader):
@@ -415,15 +462,21 @@ def train(train_loader, model, criterion, optimizer, epoch, args):
             images[1] = images[1].cuda(args.gpu, non_blocking=True)
 
         # compute output
-        output, target = model(im_q=images[0], im_k=images[1])
-        loss = criterion(output, target)
+        if mode == "off":
+            output, target = model(im_q=images[0], im_k=images[1])
+            loss = criterion(output, target)
+        else:
+            output, target, cosines = model(
+                im_q=images[0], im_k=images[1], return_cosines=True
+            )
+            loss = cosine_infonce_loss(output, target, cosines)
 
         # acc1/acc5 are (K+1)-way contrast classifier accuracy
         # measure accuracy and record loss
         acc1, acc5 = accuracy(output, target, topk=(1, 5))
-        losses.update(loss.item(), images[0].size(0))
-        top1.update(acc1[0], images[0].size(0))
-        top5.update(acc5[0], images[0].size(0))
+        losses.update(loss.item(), target.size(0))
+        top1.update(acc1[0], target.size(0))
+        top5.update(acc5[0], target.size(0))
 
         # compute gradient and do SGD step
         optimizer.zero_grad()
@@ -436,6 +489,7 @@ def train(train_loader, model, criterion, optimizer, epoch, args):
 
         if i % args.print_freq == 0:
             progress.display(i)
+    return losses.avg
 
 
 def save_checkpoint(state, is_best, filename="checkpoint.pth.tar"):
@@ -510,7 +564,7 @@ def accuracy(output, target, topk=(1,)):
 
         res = []
         for k in topk:
-            correct_k = correct[:k].view(-1).float().sum(0, keepdim=True)
+            correct_k = correct[:k].reshape(-1).float().sum(0, keepdim=True)
             res.append(correct_k.mul_(100.0 / batch_size))
         return res
 

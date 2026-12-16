@@ -6,6 +6,8 @@
 import torch
 import torch.nn as nn
 
+from .cifar import use_cifar_stem
+
 
 class MoCo(nn.Module):
     """
@@ -13,23 +15,32 @@ class MoCo(nn.Module):
     https://arxiv.org/abs/1911.05722
     """
 
-    def __init__(self, base_encoder, dim=128, K=65536, m=0.999, T=0.07, mlp=False):
+    def __init__(
+        self, base_encoder, dim=128, K=65536, m=0.999, T=0.07, mlp=False,
+        cifar=False, symmetric=False,
+    ):
         """
         dim: feature dimension (default: 128)
         K: queue size; number of negative keys (default: 65536)
         m: moco momentum of updating key encoder (default: 0.999)
         T: softmax temperature (default: 0.07)
+        symmetric: contrast both view orders with one EMA and one shared queue
         """
         super(MoCo, self).__init__()
 
         self.K = K
         self.m = m
         self.T = T
+        self.symmetric = symmetric
 
         # create the encoders
         # num_classes is the output fc dimension
         self.encoder_q = base_encoder(num_classes=dim)
         self.encoder_k = base_encoder(num_classes=dim)
+
+        if cifar:
+            use_cifar_stem(self.encoder_q)
+            use_cifar_stem(self.encoder_k)
 
         if mlp:  # hack: brute-force replacement
             dim_mlp = self.encoder_q.fc.weight.shape[1]
@@ -70,7 +81,11 @@ class MoCo(nn.Module):
         batch_size = keys.shape[0]
 
         ptr = int(self.queue_ptr)
-        assert self.K % batch_size == 0  # for simplicity
+        if self.K % batch_size or ptr % batch_size:
+            raise ValueError(
+                f"queue size {self.K} and pointer {ptr} must be multiples of "
+                f"the global keys per step ({batch_size})"
+            )
 
         # replace the keys at ptr (dequeue and enqueue)
         self.queue[:, ptr : ptr + batch_size] = keys.T
@@ -92,7 +107,7 @@ class MoCo(nn.Module):
         num_gpus = batch_size_all // batch_size_this
 
         # random shuffle index
-        idx_shuffle = torch.randperm(batch_size_all).cuda()
+        idx_shuffle = torch.randperm(batch_size_all).to(x.device)
 
         # broadcast to all gpus
         torch.distributed.broadcast(idx_shuffle, src=0)
@@ -125,14 +140,20 @@ class MoCo(nn.Module):
 
         return x_gather[idx_this]
 
-    def forward(self, im_q, im_k):
+    def forward(self, im_q, im_k, return_cosines=False):
         """
         Input:
             im_q: a batch of query images
             im_k: a batch of key images
         Output:
-            logits, targets
+            logits, targets, optionally detached (positive, negative) cosines
         """
+
+        if self.symmetric:
+            # Both directions see the same queue snapshot and momentum encoder.
+            a, b = im_q, im_k
+            im_q = torch.cat((a, b), dim=0)
+            im_k = torch.cat((b, a), dim=0)
 
         # compute query features
         q = self.encoder_q(im_q)  # queries: NxC
@@ -165,11 +186,13 @@ class MoCo(nn.Module):
         logits /= self.T
 
         # labels: positive key indicators
-        labels = torch.zeros(logits.shape[0], dtype=torch.long).cuda()
+        labels = torch.zeros(logits.shape[0], dtype=torch.long, device=logits.device)
 
         # dequeue and enqueue
         self._dequeue_and_enqueue(k)
 
+        if return_cosines:
+            return logits, labels, (l_pos.detach(), l_neg.detach())
         return logits, labels
 
 

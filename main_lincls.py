@@ -26,6 +26,8 @@ import torchvision.datasets as datasets
 import torchvision.models as models
 import torchvision.transforms as transforms
 
+from moco import cifar
+
 
 model_names = sorted(
     name
@@ -34,6 +36,9 @@ model_names = sorted(
 )
 
 parser = argparse.ArgumentParser(description="PyTorch ImageNet Training")
+parser.add_argument(
+    "--cifar", type=int, choices=(10, 100), help="use the 32px CIFAR ResNet protocol"
+)
 parser.add_argument("data", metavar="DIR", help="path to dataset")
 parser.add_argument(
     "-a",
@@ -199,6 +204,9 @@ def main():
 def main_worker(gpu, ngpus_per_node, args):
     global best_acc1
     args.gpu = gpu
+    seeded_cifar = args.cifar is not None and args.seed is not None
+    if seeded_cifar:
+        cifar.seed_worker(args.seed)
 
     # suppress printing if not master
     if args.multiprocessing_distributed and args.gpu != 0:
@@ -226,7 +234,11 @@ def main_worker(gpu, ngpus_per_node, args):
         )
     # create model
     print("=> creating model '{}'".format(args.arch))
-    model = models.__dict__[args.arch]()
+    if args.cifar:
+        model = models.__dict__[args.arch](num_classes=args.cifar)
+        cifar.use_cifar_stem(model)
+    else:
+        model = models.__dict__[args.arch]()
 
     # freeze all layers but the last fc
     for name, param in model.named_parameters():
@@ -328,12 +340,13 @@ def main_worker(gpu, ngpus_per_node, args):
         else:
             print("=> no checkpoint found at '{}'".format(args.resume))
 
-    cudnn.benchmark = True
+    cudnn.benchmark = not seeded_cifar
 
     # Data loading code
     traindir = os.path.join(args.data, "train")
     valdir = os.path.join(args.data, "val")
-    normalize = transforms.Normalize(
+    crop_size = 32 if args.cifar else 224
+    normalize = cifar.normalize() if args.cifar else transforms.Normalize(
         mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
     )
 
@@ -341,7 +354,7 @@ def main_worker(gpu, ngpus_per_node, args):
         traindir,
         transforms.Compose(
             [
-                transforms.RandomResizedCrop(224),
+                transforms.RandomResizedCrop(crop_size),
                 transforms.RandomHorizontalFlip(),
                 transforms.ToTensor(),
                 normalize,
@@ -350,7 +363,9 @@ def main_worker(gpu, ngpus_per_node, args):
     )
 
     if args.distributed:
-        train_sampler = torch.utils.data.distributed.DistributedSampler(train_dataset)
+        train_sampler = torch.utils.data.distributed.DistributedSampler(
+            train_dataset, seed=args.seed if seeded_cifar else 0
+        )
     else:
         train_sampler = None
 
@@ -368,8 +383,8 @@ def main_worker(gpu, ngpus_per_node, args):
             valdir,
             transforms.Compose(
                 [
-                    transforms.Resize(256),
-                    transforms.CenterCrop(224),
+                    transforms.Resize(32 if args.cifar else 256),
+                    transforms.CenterCrop(crop_size),
                     transforms.ToTensor(),
                     normalize,
                 ]
@@ -611,7 +626,7 @@ def accuracy(output, target, topk=(1,)):
 
         res = []
         for k in topk:
-            correct_k = correct[:k].view(-1).float().sum(0, keepdim=True)
+            correct_k = correct[:k].reshape(-1).float().sum(0, keepdim=True)
             res.append(correct_k.mul_(100.0 / batch_size))
         return res
 

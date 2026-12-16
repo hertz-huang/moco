@@ -1,3 +1,27 @@
+# MoCo 余弦加权实验
+
+基于 [官方 MoCo 3b42c2a](https://github.com/facebookresearch/moco/tree/3b42c2a12afd20da783501e87c3ea837c054397c)。仅实现 Inside 内部加权，保留原始 InfoNCE 作为对照。下方保留官方 ImageNet 说明。
+
+| 单卡脚本 `--method` | 预训练 `--cosine-infonce` | 前 30 轮 | 第 31 轮起 |
+| --- | --- | --- | --- |
+| baseline | off（默认） | InfoNCE | InfoNCE |
+| inside（脚本默认） | inside | InfoNCE | 在 softmax 内给正负样本分别加权 |
+
+`--cos` 只控制学习率。默认使用官方 ImageNet 设置，`--cifar 10` 或 `--cifar 100` 开启 32×32 输入和 CIFAR ResNet 网络头。
+
+矩阵版使用的两层投影与双向对比可通过 `--mlp --symmetric` 启用。两个开关相互独立，均可搭配 Inside 或 Baseline。
+
+[公式和梯度说明](docs/weighting.md) · [CIFAR 单卡运行方法](docs/cifar.md) · [改动与核验](docs/changes.md)
+
+环境已在 Python 3.8.20、PyTorch 2.4.1、torchvision 0.19.1 上完成 CPU 测试。正式训练需要 CUDA 和 NCCL。下列命令仅运行测试和预览。
+
+```bash
+python -m unittest discover -s tests -v
+python run_cifar.py --data-root ./data --cifar 100 --method inside --seed 0 --output runs/c100-inside-s0
+```
+
+---
+
 ## MoCo: Momentum Contrast for Unsupervised Visual Representation Learning
 
 <p align="center">
